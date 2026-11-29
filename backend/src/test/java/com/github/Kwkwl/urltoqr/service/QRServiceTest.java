@@ -19,6 +19,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import javax.imageio.ImageIO;
@@ -31,6 +32,9 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
+
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 
 @ExtendWith(MockitoExtension.class)
 class QRServiceTest {
@@ -52,8 +56,14 @@ class QRServiceTest {
     @DisplayName("URL을 복원할 수 있는 QR PNG를 저장하고 이미지와 파일명을 반환한다")
     void createQrCreatesDecodablePngAndReturnsFileName() throws Exception {
         String url = "https://example.com/products?id=123";
-        when(qrRepository.findByUrl(url)).thenReturn(Optional.empty());
-        when(qrRepository.save(any(QRCode.class)))
+
+        byte[] hash = MessageDigest.getInstance("SHA-256")
+                .digest(url.getBytes(StandardCharsets.UTF_8));
+
+        when(qrRepository.findByUrlHash(hash))
+                .thenReturn(Optional.empty());
+
+        when(qrRepository.saveAndFlush(any(QRCode.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
         QRCodeResponse response = qrService.createQr(new QRCodeRequest(url));
@@ -66,7 +76,7 @@ class QRServiceTest {
         assertEquals(url, decodeQr(response.getImage()));
 
         ArgumentCaptor<QRCode> captor = ArgumentCaptor.forClass(QRCode.class);
-        verify(qrRepository).save(captor.capture());
+        verify(qrRepository).saveAndFlush(captor.capture());
         QRCode savedQRCode = captor.getValue();
         assertEquals(url, savedQRCode.getUrl());
         assertEquals(response.getImageName(), savedQRCode.getImageName());
@@ -77,25 +87,40 @@ class QRServiceTest {
         );
     }
 
+
     @Test
     @DisplayName("이미 등록된 URL이면 새로 생성하지 않고 기존 이미지와 파일명을 반환한다")
     void createQrReturnsExistingImageAndFileNameWithoutCreatingAnotherOne() throws Exception {
         String url = "https://example.com/already-created";
         String existingImageName = "existing.png";
         byte[] existingImage = new byte[] {1, 2, 3, 4};
+
         Path existingImagePath = tempDir.resolve(existingImageName);
         Files.write(existingImagePath, existingImage);
 
-        when(qrRepository.findByUrl(url)).thenReturn(Optional.of(
-                new QRCode(url, existingImageName, existingImagePath.toString())
+        // 실제 QRService와 동일한 방식으로 SHA-256 계산
+        byte[] hash = MessageDigest.getInstance("SHA-256")
+                .digest(url.getBytes(StandardCharsets.UTF_8));
+
+        // 해시 기반 조회 Mocking
+        when(qrRepository.findByUrlHash(hash)).thenReturn(Optional.of(
+                new QRCode(
+                        url,
+                        hash,
+                        existingImageName,
+                        existingImagePath.toString()
+                )
         ));
 
         QRCodeResponse response = qrService.createQr(new QRCodeRequest(url));
 
         assertEquals(existingImageName, response.getImageName());
         assertArrayEquals(existingImage, response.getImage());
-        verify(qrRepository, never()).save(any(QRCode.class));
+
+        // 신규 QR이 저장되지 않았는지 확인
+        verify(qrRepository, never()).saveAndFlush(any(QRCode.class));
     }
+
 
     @Test
     @DisplayName("URL이 null이면 QR 생성을 거부하고 저장소를 호출하지 않는다")
@@ -148,4 +173,81 @@ class QRServiceTest {
         );
         return new MultiFormatReader().decode(bitmap).getText();
     }
+
+
+    @Test
+    @DisplayName("동일 URL 저장 중 UNIQUE 충돌이 발생하면 기존 QR을 반환한다")
+    void createQrReturnsExistingQrWhenUniqueConstraintViolated() throws Exception {
+        String url = "https://example.com/concurrent";
+
+        byte[] hash = MessageDigest.getInstance("SHA-256")
+                .digest(url.getBytes(StandardCharsets.UTF_8));
+
+        String existingImageName = "existing-concurrent.png";
+        Path existingImagePath = tempDir.resolve(existingImageName);
+
+        byte[] existingImage = new byte[] {1, 2, 3, 4};
+        Files.write(existingImagePath, existingImage);
+
+        QRCode existingQr = new QRCode(
+                url,
+                hash,
+                existingImageName,
+                existingImagePath.toString()
+        );
+
+        // 첫 번째 조회에서는 QR이 존재하지 않음
+        // UNIQUE 충돌 이후 두 번째 조회에서는 기존 QR 발견
+        when(qrRepository.findByUrlHash(hash))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(existingQr));
+
+        // 다른 요청이 먼저 저장했다고 가정
+        when(qrRepository.saveAndFlush(any(QRCode.class)))
+                .thenThrow(new DataIntegrityViolationException(
+                        "Duplicate entry for url_hash"
+                ));
+
+        QRCodeResponse response = qrService.createQr(new QRCodeRequest(url));
+
+        assertEquals(existingImageName, response.getImageName());
+        assertArrayEquals(existingImage, response.getImage());
+
+        verify(qrRepository, times(2)).findByUrlHash(hash);
+        verify(qrRepository).saveAndFlush(any(QRCode.class));
+    }
+
+
+    @Test
+    @DisplayName("동일한 해시로 다른 URL이 조회되면 해시 충돌 예외를 발생시킨다")
+    void createQrRejectsHashCollision() throws Exception {
+        String requestedUrl = "https://example.com/requested";
+        String storedUrl = "https://example.com/different";
+
+        byte[] hash = MessageDigest.getInstance("SHA-256")
+                .digest(requestedUrl.getBytes(StandardCharsets.UTF_8));
+
+        QRCode existingQr = new QRCode(
+                storedUrl,
+                hash,
+                "existing.png",
+                tempDir.resolve("existing.png").toString()
+        );
+
+        when(qrRepository.findByUrlHash(hash))
+                .thenReturn(Optional.of(existingQr));
+
+        IllegalStateException exception = assertThrows(
+                IllegalStateException.class,
+                () -> qrService.createQr(new QRCodeRequest(requestedUrl))
+        );
+
+        assertEquals(
+                "SHA-256 해시 충돌이 발생했습니다.",
+                exception.getMessage()
+        );
+
+        verify(qrRepository, never()).saveAndFlush(any(QRCode.class));
+    }
+
 }
