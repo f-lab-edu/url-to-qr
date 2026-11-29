@@ -9,4 +9,6 @@ import java.util.Optional;
 @Repository
 public interface QRRepository extends JpaRepository<QRCode, Long> {
     Optional<QRCode> findByUrl(String url);
+
+    Optional<QRCode> findByUrlHash(byte[] urlHash);
 }

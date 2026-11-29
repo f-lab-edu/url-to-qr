@@ -9,12 +9,16 @@ import lombok.NoArgsConstructor;
 @Getter
 @NoArgsConstructor
 public class QRCode {
+
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(nullable = false, unique = true, length = 2048)
+    @Column(nullable = false, length = 2048)
     private String url;
+
+    @Column(name = "url_hash", columnDefinition = "BINARY(32)")
+    private byte[] urlHash;
 
     @Column(nullable = false, length = 2048)
     private String imageName;
@@ -22,10 +26,15 @@ public class QRCode {
     @Column(nullable = false)
     private String imagePath;
 
-    public QRCode(String url, String imageName, String imagePath) {
+    public QRCode(
+            String url,
+            byte[] urlHash,
+            String imageName,
+            String imagePath
+    ) {
         this.url = url;
+        this.urlHash = urlHash;
         this.imageName = imageName;
         this.imagePath = imagePath;
     }
-
 }
